@@ -1,0 +1,32 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+
+# Python caches and environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local application data and uploaded/generated material
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+backend/data/
+backend/uploads/
+backend/output/
+backend/logs/
+work/
+
+# Frontend dependencies and generated build output
+frontend/node_modules/
+frontend/dist/
+
+# Operating system metadata
+.DS_Store
+Thumbs.db

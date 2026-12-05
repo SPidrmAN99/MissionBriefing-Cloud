@@ -1,0 +1,15 @@
+fastapi
+uvicorn[standard]
+python-multipart
+openai
+python-dotenv
+pymupdf
+requests
+beautifulsoup4
+python-docx
+pyvis
+python-pptx
+openpyxl
+ddgs
+azure-identity
+azure-storage-blob

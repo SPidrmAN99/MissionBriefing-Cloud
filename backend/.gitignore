@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+uploads/
+output/
+data/
+logs/
+*.py[cod]
+missionbriefing.sqlite3*
