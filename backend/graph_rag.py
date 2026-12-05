@@ -27,12 +27,22 @@ def _location_fields(location: dict) -> dict:
     }
 
 
+MAX_VISION_DESCRIPTIONS_PER_SOURCE = 5
+
+
+def _fallback_image_description(image: dict, location: dict) -> str:
+    where = location.get("label") or location.get("page") or location.get("slide") or "document"
+    filename = Path(str(image.get("filename") or "")).name
+    return str(image.get("alt_text") or
+               f"Document visual at {where}: {image.get('source_reference') or filename}")[:2000]
+
+
 def _describe_image(image: dict, output_dir: Path, client, model_name: str | None) -> str:
     filename = Path(str(image.get("filename") or "")).name
     path = output_dir / "images" / filename
     location = image.get("source_location") or image.get("location") or {}
     where = location.get("label") or location.get("page") or location.get("slide") or "document"
-    fallback = str(image.get("alt_text") or f"Document visual at {where}: {image.get('source_reference') or filename}")[:2000]
+    fallback = _fallback_image_description(image, location)
     if not model_name or client is None or not path.is_file() or path.stat().st_size > 8 * 1024 * 1024:
         return fallback
     mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}.get(path.suffix.lower())
@@ -51,6 +61,7 @@ def _describe_image(image: dict, output_dir: Path, client, model_name: str | Non
             ],
             response_format={"type": "json_object"},
             max_completion_tokens=500,
+            timeout=20.0,
         )
         parsed = json.loads(response.choices[0].message.content or "{}")
         return str(parsed.get("description") or fallback)[:2000]
@@ -60,7 +71,8 @@ def _describe_image(image: dict, output_dir: Path, client, model_name: str | Non
 
 def build_source_records(*, conversation_id: str, source_id: str, sections: list[dict],
                          images: list[dict], graph: dict, output_dir: Path,
-                         chunk_builder, image_client=None, image_model: str | None = None) -> tuple[list[VectorRecord], dict]:
+                         chunk_builder, image_client=None, image_model: str | None = None,
+                         on_image_progress=None) -> tuple[list[VectorRecord], dict]:
     records: list[VectorRecord] = []
     image_locations = [(image, image.get("source_location") or image.get("location") or {}) for image in images]
     for chunk in chunk_builder(sections):
@@ -100,11 +112,16 @@ def build_source_records(*, conversation_id: str, source_id: str, sections: list
                                     source_id, "node", text, metadata))
 
     descriptions = {}
-    for image, location in image_locations[:150]:
+    indexed_images = image_locations[:150]
+    vision_limit = min(len(indexed_images), MAX_VISION_DESCRIPTIONS_PER_SOURCE)
+    for image_index, (image, location) in enumerate(indexed_images, 1):
         filename = Path(str(image.get("filename") or "")).name
         if not filename:
             continue
-        description = _describe_image(image, output_dir, image_client, image_model)
+        if image_index <= vision_limit:
+            description = _describe_image(image, output_dir, image_client, image_model)
+        else:
+            description = _fallback_image_description(image, location)
         node_ids = [str(node.get("id")) for node in graph.get("nodes", [])
                     if any(_same_location(location, source_location)
                            for source_location in node.get("source_locations", []))]
@@ -115,6 +132,8 @@ def build_source_records(*, conversation_id: str, source_id: str, sections: list
         records.append(VectorRecord(f"{source_id}:image:{filename}", conversation_id,
                                     source_id, "image", description, metadata))
         descriptions[filename] = description
+        if on_image_progress:
+            on_image_progress(image_index, len(indexed_images), vision_limit)
     return records, descriptions
 
 

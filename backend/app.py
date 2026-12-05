@@ -441,18 +441,27 @@ def _process_source(conversation_id: str, source_id: str, source: str, name: str
             if not isinstance(graph_data, dict) or not isinstance(graph_data.get("nodes"), list):
                 raise RuntimeError("The pipeline completed without a valid graph JSON.")
             _set_progress(stage="indexing", message="Indexing source text, concepts, and visuals", progress=92)
+
+            def report_image_progress(current, total, vision_limit):
+                progress = 92 + round(5 * current / max(1, total))
+                _set_progress(stage="indexing",
+                              message=f"Indexing visual {current}/{total} · describing up to {vision_limit} with vision",
+                              current=current, total=total, progress=progress)
+
             records, descriptions = build_source_records(
                 conversation_id=conversation_id, source_id=source_id, sections=sections_data,
                 images=image_data, graph=graph_data, output_dir=output_dir,
                 chunk_builder=lambda sections: sections,
                 image_client=runtime.initialize_client() if settings.image_model else None,
                 image_model=settings.image_model,
+                on_image_progress=report_image_progress,
             )
             for image in image_data:
                 image["description"] = descriptions.get(Path(image.get("filename", "")).name, image.get("alt_text", ""))
                 image["asset_key"] = f"images/{Path(image.get('filename', '')).name}"
             (output_dir / "document_images.json").write_text(json.dumps(image_data, ensure_ascii=False, indent=2), encoding="utf-8")
             index_info = index_source(vector_index, records)
+            _set_progress(stage="indexing", message="Saving source graph and indexed records", progress=98)
             metadata = diagnostics.get("document", {})
             for file_path in output_dir.rglob("*"):
                 if file_path.is_file():
