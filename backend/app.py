@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
@@ -393,8 +393,9 @@ def _graph_retrieval(client, source_row, search_query: str):
                          "chunk_count": len(retrieved_chunks), "top_similarity": max([h["similarity"] for h in chunk_hits + node_hits + image_hits], default=0)}}
 
 
-def _process_source(conversation_id: str, source_id: str, source: str, name: str, uploaded_path: Path | None = None):
-    if not PROCESS_LOCK.acquire(blocking=False):
+def _process_source(conversation_id: str, source_id: str, source: str, name: str,
+                    uploaded_path: Path | None = None, lock_acquired: bool = False):
+    if not lock_acquired and not PROCESS_LOCK.acquire(blocking=False):
         if uploaded_path is not None:
             uploaded_path.unlink(missing_ok=True)
             try:
@@ -501,6 +502,28 @@ def _process_source(conversation_id: str, source_id: str, source: str, name: str
         PROCESS_LOCK.release()
 
 
+def _queue_source(background_tasks: BackgroundTasks, conversation_id: str, source_id: str,
+                  source: str, name: str, uploaded_path: Path | None = None):
+    """Reserve the single pipeline slot and return before long ingestion begins."""
+    if not PROCESS_LOCK.acquire(blocking=False):
+        if uploaded_path is not None:
+            uploaded_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=409, detail="Another source is processing. Wait for it to finish.")
+    _set_progress(state="processing", conversationId=conversation_id, sourceId=source_id,
+                  stage="queued", message="Source received. Preparing extraction…",
+                  current=0, total=0, progress=2)
+    try:
+        background_tasks.add_task(
+            _process_source, conversation_id, source_id, source, name, uploaded_path, True
+        )
+    except Exception:
+        PROCESS_LOCK.release()
+        if uploaded_path is not None:
+            uploaded_path.unlink(missing_ok=True)
+        raise
+    return {"state": "processing", "conversationId": conversation_id, "sourceId": source_id}
+
+
 @app.get("/api/health")
 def health():
     return {"status": "ok", "pipeline": "missionbriefing_pipeline.py",
@@ -585,8 +608,8 @@ def conversation(conversation_id: str):
     }
 
 
-@app.post("/api/conversations/{conversation_id}/sources/upload")
-def upload_source(conversation_id: str, file: UploadFile = File(...)):
+@app.post("/api/conversations/{conversation_id}/sources/upload", status_code=202)
+def upload_source(conversation_id: str, background_tasks: BackgroundTasks, file: UploadFile = File(...)):
     _get_conversation(conversation_id)
     filename = Path(file.filename or "").name
     extension = Path(filename).suffix.lower()
@@ -597,16 +620,18 @@ def upload_source(conversation_id: str, file: UploadFile = File(...)):
     source_id = uuid.uuid4().hex
     try:
         size = 0
-        with tempfile.TemporaryDirectory(prefix="missionbriefing-upload-") as temp:
-            source_path = Path(temp) / f"{_safe_name(Path(filename).stem)}{extension}"
-            with source_path.open("wb") as target:
-                while block := file.file.read(1024 * 1024):
-                    size += len(block)
-                    if size > MAX_UPLOAD_BYTES:
-                        raise HTTPException(status_code=413, detail="The file is larger than the configured upload limit.")
-                    target.write(block)
-            _validate_document_upload(source_path, extension)
-            return _process_source(conversation_id, source_id, str(source_path), filename, source_path)
+        temporary = tempfile.NamedTemporaryFile(prefix="missionbriefing-upload-", suffix=extension, delete=False)
+        source_path = Path(temporary.name)
+        with temporary as target:
+            while block := file.file.read(1024 * 1024):
+                size += len(block)
+                if size > MAX_UPLOAD_BYTES:
+                    source_path.unlink(missing_ok=True)
+                    raise HTTPException(status_code=413, detail="The file is larger than the configured upload limit.")
+                target.write(block)
+        _validate_document_upload(source_path, extension)
+        return _queue_source(background_tasks, conversation_id, source_id,
+                             str(source_path), filename, source_path)
     finally:
         file.file.close()
 
@@ -630,12 +655,12 @@ def _validate_document_upload(path: Path, extension: str):
             raise HTTPException(status_code=415, detail="Text documents must be UTF-8 encoded.") from exc
 
 
-@app.post("/api/conversations/{conversation_id}/sources/article")
-def article_source(conversation_id: str, request: ArticleRequest):
+@app.post("/api/conversations/{conversation_id}/sources/article", status_code=202)
+def article_source(conversation_id: str, background_tasks: BackgroundTasks, request: ArticleRequest):
     _get_conversation(conversation_id)
     url = _public_url(request.url)
     source_id = uuid.uuid4().hex
-    return _process_source(conversation_id, source_id, url, urlsplit(url).hostname or url)
+    return _queue_source(background_tasks, conversation_id, source_id, url, urlsplit(url).hostname or url)
 
 
 @app.post("/api/conversations/{conversation_id}/sources/{source_id}/activate")

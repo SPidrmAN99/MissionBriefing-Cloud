@@ -298,16 +298,32 @@ function App() {
     setProgress({ state: 'processing', stage: 'extracting', message: 'Starting the full learning pipeline', current: 0, total: 0, progress: 2 })
     try {
       const conversationId = await ensureConversation()
-      let data: Source
+      let accepted: { state: string; conversationId: string; sourceId: string }
       if (kind === 'file' && selectedFile) {
         const form = new FormData()
         form.append('file', selectedFile)
-        data = await api<Source>(`/api/conversations/${conversationId}/sources/upload`, { method: 'POST', body: form })
+        accepted = await api<{ state: string; conversationId: string; sourceId: string }>(`/api/conversations/${conversationId}/sources/upload`, { method: 'POST', body: form })
       } else {
-        data = await api<Source>(`/api/conversations/${conversationId}/sources/article`, {
+        accepted = await api<{ state: string; conversationId: string; sourceId: string }>(`/api/conversations/${conversationId}/sources/article`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }),
         })
       }
+      const deadline = Date.now() + 15 * 60 * 1000
+      let data: Source | undefined
+      while (Date.now() < deadline) {
+        await new Promise(resolve => window.setTimeout(resolve, 1000))
+        const status = await api<Progress>('/api/status')
+        if (status.sourceId !== accepted.sourceId) continue
+        setProgress(status)
+        if (status.state === 'failed') throw new Error(status.message || 'Source processing failed.')
+        if (status.state === 'complete') {
+          const completed = await api<ConversationData>(`/api/conversations/${conversationId}`)
+          data = completed.sources.find(source => source.id === accepted.sourceId)
+          if (!data) throw new Error('Processing finished, but the source was not saved. Please retry once.')
+          break
+        }
+      }
+      if (!data) throw new Error('This source is taking longer than expected. Check the progress and try again if it failed.')
       await refreshConversations()
       await loadConversation(conversationId)
       setSelectedNodeId(data.nodes[0]?.id ?? null)
